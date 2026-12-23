@@ -1,0 +1,110 @@
+name: Render phim Me diep vien
+
+on:
+  workflow_dispatch:
+    inputs:
+      machines:
+        description: "Số máy chạy song song (1-20)"
+        default: "20"
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  LIBGL_ALWAYS_SOFTWARE: "1"
+  GALLIUM_DRIVER: llvmpipe
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.p.outputs.matrix }}
+      n: ${{ steps.p.outputs.n }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Giải nén và kiểm tra file
+        id: p
+        env:
+          MACHINES: ${{ inputs.machines }}
+        run: |
+          set -euo pipefail
+          test -f project.zip || { echo "::error::Không thấy project.zip ở thư mục gốc của repo"; exit 1; }
+          unzip -q -o project.zip -d work
+          cd work
+          python3 ci.py plan "$MACHINES"
+
+  render:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    name: render ${{ matrix.id }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Cài thư viện
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq || sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg unzip libegl1 libegl-mesa0 libgl1 libglx-mesa0 libgl1-mesa-dri libgbm1
+          pip install --quiet numpy==2.5.3 moderngl==5.13.0 glcontext==3.3.0 pillow==13.0.0
+          unzip -q -o project.zip -d work
+      - name: Render đoạn ${{ matrix.id }}
+        working-directory: work
+        env:
+          START: ${{ matrix.start }}
+          COUNT: ${{ matrix.count }}
+          ID: ${{ matrix.id }}
+        run: |
+          set -euo pipefail
+          python render.py --start "$START" --count "$COUNT" --out "part_$ID.mp4"
+          python ci.py check "part_$ID.mp4" "$START" "$COUNT"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: part_${{ matrix.id }}
+          path: work/part_${{ matrix.id }}.mp4
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+          overwrite: true
+
+  merge:
+    needs: [plan, render]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - name: Cài ffmpeg
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq || sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg unzip
+          unzip -q -o project.zip -d work
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: part_*
+          path: work/parts
+          merge-multiple: true
+      - name: Ghép, gắn tiếng, kiểm tra số khung
+        working-directory: work
+        env:
+          N: ${{ needs.plan.outputs.n }}
+        run: |
+          set -euo pipefail
+          python3 ci.py merge parts "$N" me-diep-vien-1080p60.mp4
+      - uses: actions/upload-artifact@v6
+        with:
+          name: me-diep-vien-1080p60
+          path: work/me-diep-vien-1080p60.mp4
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+          overwrite: true
